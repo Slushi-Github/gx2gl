@@ -11,6 +11,7 @@ extern "C" {
 #include <gx2/surface.h>
 #include <gx2/state.h>
 #include <gx2/context.h>
+#include <gx2/clear.h>
 #include <gx2/event.h>
 #include <gx2/display.h>
 #include <gx2/registers.h>
@@ -100,9 +101,27 @@ static GLFramebuffer g_framebuffers[MAX_FRAMEBUFFERS];
 static GLRenderbuffer g_renderbuffers[MAX_RENDERBUFFERS];
 static bool g_default_framebuffer_uses_drc = false;
 
+// WHBGfx allocates the default depth buffer as a depth-only (D32) surface,
+// which has no stencil. OpenFL masks rely on the stencil buffer, so we keep
+// our own D24S8 depth-stencil surface. It is only bound while stencil
+// operations are in use, so normal rendering keeps using WHBGfx's buffer.
+typedef struct {
+    bool ready;
+    uint32_t width;
+    uint32_t height;
+    GX2DepthBuffer buffer;
+} GLDefaultDepthStencil;
+
+static GLDefaultDepthStencil g_default_depth_stencil[2];
+static bool g_default_stencil_active = false;
+static int g_default_stencil_target = -1;
+
 static bool attachment_ref_present(const GLAttachmentRef *attachment);
 static GLRenderbuffer *get_renderbuffer(GLuint id);
 static GX2ColorBuffer *get_default_color_buffer(void);
+static GX2DepthBuffer *get_default_depth_stencil(void);
+static bool default_framebuffer_stencil_active(void);
+static void free_default_depth_stencil(void);
 static void clear_attachment_ref(GLAttachmentRef *attachment);
 static void free_framebuffer_texture_target(GLFramebuffer *fb, uint32_t index);
 static uint32_t texture_level_extent(uint32_t extent, GLint level);
@@ -1264,6 +1283,82 @@ static GX2ColorBuffer *get_default_color_buffer(void) {
     return preferred && preferred->surface.image ? preferred : NULL;
 }
 
+static GX2DepthBuffer *get_default_depth_stencil(void) {
+    GX2ColorBuffer *color = get_default_color_buffer();
+    GLDefaultDepthStencil *slot;
+    GX2Surface surface;
+    GX2RResourceFlags surface_flags;
+
+    if (!color || !color->surface.image || !color->surface.width ||
+        !color->surface.height) {
+        return NULL;
+    }
+
+    slot = &g_default_depth_stencil[g_default_framebuffer_uses_drc ? 1 : 0];
+    if (slot->ready && slot->buffer.surface.image &&
+        slot->width == color->surface.width &&
+        slot->height == color->surface.height) {
+        return &slot->buffer;
+    }
+
+    free_surface_storage(&slot->buffer.surface);
+    memset(slot, 0, sizeof(*slot));
+
+    memset(&surface, 0, sizeof(surface));
+    surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    surface.width = color->surface.width;
+    surface.height = color->surface.height;
+    surface.depth = 1;
+    surface.mipLevels = 1;
+    surface.format = GX2_SURFACE_FORMAT_FLOAT_D24_S8;
+    surface.aa = color->surface.aa;
+    surface.use = GX2_SURFACE_USE_DEPTH_BUFFER;
+    surface.tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(&surface);
+
+    surface_flags = build_framebuffer_surface_flags(GL_DEPTH_STENCIL, true, false);
+    if (!GX2RCreateSurface(&surface, surface_flags)) {
+        memset(slot, 0, sizeof(*slot));
+        return NULL;
+    }
+
+    init_depth_buffer_from_surface(&slot->buffer, &surface);
+    slot->width = color->surface.width;
+    slot->height = color->surface.height;
+    slot->ready = true;
+    return &slot->buffer;
+}
+
+static bool default_framebuffer_stencil_active(void) {
+    int i;
+
+    if (!g_gl_context) return false;
+
+    // Only function comparisons other than ALWAYS or non-KEEP operations
+    // count as "stencil in use". The default write mask is 0xFF even for
+    // normal drawing, so it must not be used here.
+    for (i = 0; i < 2; ++i) {
+        if (g_gl_context->stencil_func[i] != GL_ALWAYS ||
+            g_gl_context->stencil_fail[i] != GL_KEEP ||
+            g_gl_context->stencil_zfail[i] != GL_KEEP ||
+            g_gl_context->stencil_zpass[i] != GL_KEEP) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_default_depth_stencil(void) {
+    uint32_t i;
+
+    for (i = 0; i < 2; ++i) {
+        free_surface_storage(&g_default_depth_stencil[i].buffer.surface);
+        memset(&g_default_depth_stencil[i], 0, sizeof(g_default_depth_stencil[i]));
+    }
+    g_default_stencil_active = false;
+    g_default_stencil_target = -1;
+}
+
 static GX2DepthBuffer *get_default_depth_buffer(void) {
     GX2DepthBuffer *preferred = g_default_framebuffer_uses_drc ? WHBGfxGetDRCDepthBuffer()
                                                                : WHBGfxGetTVDepthBuffer();
@@ -1304,6 +1399,7 @@ void gl_framebuffer_shutdown(void) {
     }
     memset(g_framebuffers, 0, sizeof(g_framebuffers));
     memset(g_renderbuffers, 0, sizeof(g_renderbuffers));
+    free_default_depth_stencil();
     g_default_framebuffer_uses_drc = false;
 }
 
@@ -3941,9 +4037,33 @@ void gl_bind_framebuffers(void) {
     GLuint fbo = g_gl_context->bound_framebuffer;
     if (fbo == 0) {
         GX2ColorBuffer *default_color = get_default_color_buffer();
-        GX2DepthBuffer *default_depth = get_default_depth_buffer();
+        GX2DepthBuffer *default_depth;
+        bool use_stencil = default_framebuffer_stencil_active();
+        int target = g_default_framebuffer_uses_drc ? 1 : 0;
+
+        default_depth = use_stencil ? get_default_depth_stencil() : NULL;
+        if (!default_depth) {
+            use_stencil = false;
+            default_depth = get_default_depth_buffer();
+        }
+
         if (default_color) GX2SetColorBuffer(default_color, GX2_RENDER_TARGET_0);
         if (default_depth) GX2SetDepthBuffer(default_depth);
+
+        if (use_stencil && default_depth &&
+            (!g_default_stencil_active || g_default_stencil_target != target)) {
+            // Prime the private depth-stencil for this mask pass. A GPU
+            // clear dirties register state, so restore it and re-bind.
+            GX2ClearDepthStencilEx(default_depth, 1.0f, 0,
+                                   (GX2ClearFlags)(GX2_CLEAR_FLAGS_DEPTH |
+                                                   GX2_CLEAR_FLAGS_STENCIL));
+            gl_restore_after_gpu_clear();
+            if (default_color) GX2SetColorBuffer(default_color, GX2_RENDER_TARGET_0);
+            GX2SetDepthBuffer(default_depth);
+        }
+        g_default_stencil_active = use_stencil;
+        g_default_stencil_target = use_stencil ? target : -1;
+
         apply_framebuffer_output_state(&g_framebuffers[0], true);
         return;
     }

@@ -1278,8 +1278,8 @@ void gl_flush_state(void) {
 
   if (!g_gl_context) return;
 
-  dirty = g_gl_context->dirty_flags;
   gl_bind_framebuffers();
+  dirty = g_gl_context->dirty_flags;
   emit_alpha_state();
 
   if (dirty & (GL_DIRTY_VIEWPORT | GL_DIRTY_FRAMEBUFFER)) {
